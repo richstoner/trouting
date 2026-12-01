@@ -72,6 +72,8 @@ def _lib():
     lib.g_occ.argtypes = [P]
     lib.g_hist.restype = P
     lib.g_hist.argtypes = [P]
+    lib.g_pops.restype = l
+    lib.g_pops.argtypes = [P]
     lib.g_begin.argtypes = [P, i]
     lib.g_mark.argtypes = [P, P, l, i]
     lib.g_neck_region.argtypes = [P, i]
@@ -174,6 +176,10 @@ class Grid:
                 keep = ~same
                 nodes, thin = nodes[keep], thin[keep]
         return Path(nodes, thin)
+
+    def pops(self):
+        """Heap pops since the last call (the search log's measure of work)."""
+        return int(LIB.g_pops(self.g))
 
     def stamp(self, nodes, thin, vias, rt, rt2, rv, sign):
         nodes, vias = i32(nodes), i32(vias)

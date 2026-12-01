@@ -62,6 +62,9 @@ class Options:
                              # (up front, for every pad; 0: off, starved pads are fed after routing)
     min_spokes = 2           # KiCad's zone minimum spoke count
     log = print
+    # instrumentation (None: off): a list that gets one dict per C search / per net routed in a round
+    search_log = None
+    net_log = None
 
 
 class Router:
@@ -250,6 +253,7 @@ class Router:
         self.failed = {}         # net -> list of terminals it couldn't reach
         self.stamped = set()
         self.hard = False        # the repair pass: other nets' copper is a wall
+        self._round, self._phase, self._grow = 0, "setup", -1     # where a search happens (search log)
 
     def boxed_in(self, n, w):
         """Cells near net n's pads from which a track of width w can't get out (fixed
@@ -645,7 +649,8 @@ class Router:
         k = int(np.argmin((sxy % b.W - tx) ** 2 + (sxy // b.W - ty) ** 2))
         novia = self.novia_for(n, paths)
         best = None
-        for grow in grows:
+        for gi, grow in enumerate(grows):
+            self._grow = gi
             box = self.full() if grow is None else self.bbox_of(np.concatenate([src[k:k + 1], tgt]), grow)
             s = self.in_box(src, box)
             if not len(s):
@@ -672,13 +677,23 @@ class Router:
         """One A*; if the path has two of its own vias too close, forbid vias
         around them and search again."""
         b, p = self.b, self.per[n]
+        log = self.o.search_log
         for _ in range(4):
+            if log is not None:
+                self.grid.pops()
+                t = time.perf_counter()
             path = self.grid.route(n, b.cc[n], p["kt"], p["kv"], p["thr"], p["vthr"], src, tgt, self.own[n], novia,
                                    box, tbox, self.o.via_cost, pres, hard=self.hard,
                                    kt2=p["kt2"], thr2=p["thr2"], own2=self.own2.get(n),
                                    neck_cost=self.o.neck_cost if self.neck_w[n] else 0.0,
                                    neck_switch=self.o.neck_switch, turn_cost=self.o.turn_cost,
                                    neck=self.neck_cells.get(n))
+            if log is not None:
+                log.append({"r": self._round, "ph": self._phase, "n": int(n), "g": self._grow,
+                            "box": [int(box[2] - box[0] + 1), int(box[3] - box[1] + 1)],
+                            "ns": int(len(src)), "nt": int(len(tgt)), "pops": self.grid.pops(),
+                            "t": time.perf_counter() - t, "ok": path is not None, "hard": bool(self.hard),
+                            "plane": n in self.plane_mask})
             if path is None:
                 return None
             bad = self.close_vias(n, path)
@@ -714,7 +729,8 @@ class Router:
                 todo.remove(t)
                 done = np.concatenate(paths + kept + joined) if paths or kept or joined else np.zeros(0, np.int32)
                 found = None
-                for grow in (o.near, 4 * o.near, None):
+                for gi, grow in enumerate((o.near, 4 * o.near, None)):
+                    self._grow = gi
                     box = self.full() if grow is None else self.bbox_of(t["cells"], grow)
                     x0, y0, x1, y1 = max(box[0], 0), max(box[1], 0), min(box[2], b.W - 1), min(box[3], b.H - 1)
                     sub = mask[y0:y1 + 1, x0:x1 + 1]
@@ -984,8 +1000,12 @@ class Router:
         wait = None              # (cells, round) the patience counts from: the last clearly calmer round
         self.out_of_time = False
         self.stalled = False
+        nlog = o.net_log
         for rnd in range(1, o.max_rounds + 1):
+            self._round, self._phase = rnd, "round"
             for n in todo:
+                if nlog is not None:
+                    t_net = time.perf_counter()
                 old = self.paths.get(n, [])
                 kept, keep = old, False
                 if n in self.plane_mask and old and hot_xy is not None:
@@ -1001,6 +1021,14 @@ class Router:
                 self.paths[n], self.failed[n] = self.route_net(n, pres, keep=keep)
                 self.stamp(n, +1)
                 self.stamped.add(n)
+                if nlog is not None:
+                    # the cells its old and new copper cover: what it reads and writes, for the
+                    # parallel scheduler's simulation
+                    cover = [p for p in list(old) + list(self.paths[n]) if len(p)] + \
+                            [t["entry"] for t in b.terminals[n] if len(t["entry"])]
+                    bb = self.bbox_of(np.concatenate(cover), 0) if cover else None
+                    nlog.append({"r": rnd, "n": int(n), "t": time.perf_counter() - t_net, "bbox": bb,
+                                 "plane": n in self.plane_mask, "paths": len(self.paths[n])})
             bad = {}
             for n in self.nets:
                 c = self.conflicts(n)
@@ -1135,6 +1163,7 @@ class Router:
 
     def repair(self):
         """Join each net's pieces with walls up: a path found here can't overlap anything."""
+        self._phase = "repair"
         self.hard = True
         for n in self.nets:
             self.stamp(n, -1)
@@ -1184,6 +1213,7 @@ class Router:
         Kept only if that leaves fewer connections missing."""
         def missing():
             return sum(len(self.failed.get(n, [])) for n in self.nets)
+        self._phase = "endgame"
         start = missing()
         for _ in range(tries):
             todo = [n for n in self.nets if self.failed.get(n)]

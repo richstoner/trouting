@@ -55,6 +55,7 @@ typedef struct {
                                16 own copper for a narrow track, 32 a narrow track may go here */
     uint32_t *stamp_gen;
     uint32_t gen, sgen;
+    int64_t pops;           /* heap pops since the last g_pops() (instrumentation) */
     int neck_region;        /* narrow tracks only where marked M_NECK (else anywhere) */
     /* heap */
     float *hf;
@@ -96,6 +97,8 @@ void g_free(grid_t *G)
 
 uint16_t *g_occ(grid_t *G) { return G->occ; }
 float *g_hist(grid_t *G) { return G->hist; }
+/* Heap pops since the last call (the searches' work, for the search log). */
+int64_t g_pops(grid_t *G) { int64_t p = G->pops; G->pops = 0; return p; }
 
 /* ---- heap ---- */
 static void hpush(grid_t *G, float f, int32_t n)
@@ -231,6 +234,7 @@ int64_t g_route(grid_t *G, int net, int kt, int kv, float thr, float vthr,
     float f;
     while (G->hlen) {
         int64_t u = hpop(G, &f);
+        G->pops++;
         if (G->seen[u] != gen) continue;
         float gu = G->g[u];
         int s = u >= N;
