@@ -227,6 +227,52 @@ Bug reports with a board attached are the most useful thing you can send.
 | `trouting/parallel.py` | The worker processes: fork and pipes on Linux (KiCad's snap doesn't allow the semaphores `multiprocessing` needs), a spawn pool on Windows and macOS. |
 | `trouting/job.py`, `plugin/` | The KiCad plugin: the dialogs, and the router run as a job of its own. |
 
+## This fork: rule areas, and the GPU's guidance field (Apple silicon)
+
+Two changes over upstream, on the `metal` branch (`macvr-rule-areas` has the first alone).
+
+**Rule areas that forbid tracks but allow vias.** Upstream read such an area as copper. A through via,
+which needs room on every layer, then could go nowhere under one, and a plane under it had no room to
+fill. A 6-layer board with no-track areas on its plane layers got no vias at all. Now tracks keep out
+of such an area (a distance field of its own), vias pass through it, and a via lands on a cell in it
+only to reach a target (a plane), as KiCad has it.
+
+**The guidance field on the GPU** (`--gpu auto|on|off`, default auto: on when Metal is there). For each
+search, the GPU computes the exact cost of reaching the targets from every cell of the search's box.
+It uses the router's own costs and rules (layers, history, the other nets' copper, vias, narrow
+tracks) except turn costs, so it never overestimates. The C A* takes it as its estimate in place of
+the octile distance:
+- **Work:** A* expands about 55 times fewer cells, and whole-board searches about 130 times fewer.
+- **Safety:** every step is still checked in C, so a GPU mistake can make a search slower, never its
+  copper illegal.
+- **The kernels** (`trouting/metal/kernels.metal`) do a Bellman-Ford over 16 x 16 tiles in threadgroup
+  memory. Tiles are scheduled near-far, by keys double-buffered between passes. A field stops once the
+  search's sources are settled and is read through a clamp at the best source's value (exact below
+  it, a lower bound above).
+- **Build:** `trouting/metal/host.m` keeps the grid in shared buffers (the CPU and GPU read the same
+  memory). Both are built on first use with `clang` and `xcrun metal`.
+- **Board build:** the grid is built in C now (`s_build`, threaded), bit-identical to shapely's
+  (GEOS's containment and point-to-segment distance), 14 s down to 1.5 s on a 6-layer board.
+
+**Measured on a 6-layer, 933-pad board** (one-cable v3, M5 Max):
+- Trouting's 12 setups one at a time: the GPU routed all 12 in full (the CPU 11), best 312 vias (the
+  CPU 323), median 26 s a setup (the CPU about 130 s).
+- The CLI with 8 jobs and `--no-drc`: 51 s end to end (was about 150 s).
+- The examples: demo 6 s (16 s on the CPU), stuck 37 s (144 s), the same results.
+
+**Tests** (put boards in `test/boards/`; `KICAD_PYTHON` points at KiCad's Python):
+- `test/t_static_parity.py BOARD`: the C grid build against shapely's, bit for bit.
+- `test/t_field.py BOARD ROUNDS exact|early`: every search's GPU field against the CPU's
+  (`g_field_ref`). Exact mode must be bit-identical; early mode must never be above it and must equal
+  it below the clamp.
+- `test/t_golden.py BOARD [--gpu] [--log] [--field-check]`: one setup in-process, timed, routes
+  hashed. `--compare A B` checks two runs are identical. `--field-check` measures what the CPU field
+  saves A*; `test/t_field_gate.py` summarizes it.
+- `test/t_portfolio_cmp.sh BOARD`: every setup, CPU against GPU.
+- `test/sim_parallel.py`: what running nets side by side would gain under an in-order scheduler. On
+  the board above, nothing: half its net routings include a whole-board search, which must run alone.
+  Nets are not threaded.
+
 ## Developing
 
 Test boards are not part of the repository, because they are other people's
