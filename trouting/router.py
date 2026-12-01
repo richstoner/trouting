@@ -65,6 +65,8 @@ class Options:
     # instrumentation (None: off): a list that gets one dict per C search / per net routed in a round
     search_log = None
     net_log = None
+    field_check = False      # with search_log: also run each search guided by the CPU field, and log
+                             # its work and cost beside the normal one's (the normal path is kept)
 
 
 class Router:
@@ -689,11 +691,30 @@ class Router:
                                    neck_switch=self.o.neck_switch, turn_cost=self.o.turn_cost,
                                    neck=self.neck_cells.get(n))
             if log is not None:
-                log.append({"r": self._round, "ph": self._phase, "n": int(n), "g": self._grow,
-                            "box": [int(box[2] - box[0] + 1), int(box[3] - box[1] + 1)],
-                            "ns": int(len(src)), "nt": int(len(tgt)), "pops": self.grid.pops(),
-                            "t": time.perf_counter() - t, "ok": path is not None, "hard": bool(self.hard),
-                            "plane": n in self.plane_mask})
+                e = {"r": self._round, "ph": self._phase, "n": int(n), "g": self._grow,
+                     "box": [int(box[2] - box[0] + 1), int(box[3] - box[1] + 1)],
+                     "ns": int(len(src)), "nt": int(len(tgt)), "pops": self.grid.pops(),
+                     "t": time.perf_counter() - t, "ok": path is not None, "hard": bool(self.hard),
+                     "plane": n in self.plane_mask}
+                if path is not None:
+                    e["cost"] = self.grid.last_cost()
+                if self.o.field_check:
+                    kw = dict(hard=self.hard, kt2=p["kt2"], thr2=p["thr2"], own2=self.own2.get(n),
+                              neck_cost=self.o.neck_cost if self.neck_w[n] else 0.0,
+                              neck_switch=self.o.neck_switch, turn_cost=self.o.turn_cost,
+                              neck=self.neck_cells.get(n))
+                    self.grid.field_pops()
+                    t = time.perf_counter()
+                    pf = self.grid.route(n, b.cc[n], p["kt"], p["kv"], p["thr"], p["vthr"], src, tgt, self.own[n],
+                                         novia, box, tbox, self.o.via_cost, pres, field=True, **kw)
+                    e["t_f"] = time.perf_counter() - t      # field and guided A* together
+                    e["fpops"] = self.grid.field_pops()
+                    e["pops_f"] = self.grid.pops()
+                    e["ok_f"] = pf is not None
+                    if pf is not None:
+                        e["cost_f"] = self.grid.last_cost()
+                        e["same"] = bool(path is not None and len(pf) == len(path) and np.array_equal(pf, path))
+                log.append(e)
             if path is None:
                 return None
             bad = self.close_vias(n, path)

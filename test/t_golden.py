@@ -24,6 +24,8 @@ def main():
     ap.add_argument("--setup", default="13.0,2.5", help="via cost, plane layer cost")
     ap.add_argument("--tag")
     ap.add_argument("--log", action="store_true", help="write the search and net logs")
+    ap.add_argument("--field-check", action="store_true",
+                    help="with --log: also run each search guided by the CPU field and log both")
     ap.add_argument("--compare", nargs=2, metavar="JSON")
     a = ap.parse_args()
     if a.compare:
@@ -42,6 +44,7 @@ def main():
     o.log = lambda *m: None
     if a.log:
         o.search_log, o.net_log = [], []
+        o.field_check = a.field_check
     t0 = time.time()
     b = Board(json.load(open(os.path.join(ROOT, "test", "boards", a.board + ".json"))))
     t1 = time.time()

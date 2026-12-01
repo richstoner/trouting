@@ -74,6 +74,16 @@ def _lib():
     lib.g_hist.argtypes = [P]
     lib.g_pops.restype = l
     lib.g_pops.argtypes = [P]
+    lib.g_field_ref.restype = l
+    lib.g_field_ref.argtypes = [P, i, i, i, f, f, i, f, f, f, f, f, i, i, i, i, i]
+    lib.g_field_use.argtypes = [P, i, f]
+    lib.g_field_pops.restype = l
+    lib.g_field_pops.argtypes = [P]
+    lib.g_last_cost.restype = f
+    lib.g_last_cost.argtypes = [P]
+    D = C.c_double
+    lib.s_build.argtypes = [i, i, i, D, D, D, i, P, i, P, P, P, P, P, P, P, P, P, P, P, P, i]
+    lib.s_min_dist.argtypes = [i, i, D, D, D, i, P, P, P, P, P, P]
     lib.g_begin.argtypes = [P, i]
     lib.g_mark.argtypes = [P, P, l, i]
     lib.g_neck_region.argtypes = [P, i]
@@ -140,7 +150,8 @@ class Grid:
             self.g = None
 
     def route(self, net, cc, kt, kv, thr, vthr, src, tgt, own, novia, bbox, tbox,
-              via_cost, pres, hmul=1.0, hard=False, kt2=None, thr2=None, own2=None, neck_cost=0.0, neck_switch=4.0, turn_cost=0.0, neck=None):
+              via_cost, pres, hmul=1.0, hard=False, kt2=None, thr2=None, own2=None, neck_cost=0.0, neck_switch=4.0, turn_cost=0.0, neck=None,
+              field=False, field_w=0.9999):
         """A path (a Path, source first) or None. With neck_cost > 0 the track may
         narrow to class kt2 (threshold thr2, own copper own2) where it has to; with
         neck (nodes), only there."""
@@ -157,6 +168,21 @@ class Grid:
         s = i32(src)
         if not narrow:
             kt2, thr2 = kt, thr
+        if field:
+            # the cost-to-go over the box, computed here on the CPU (the GPU's reference), as
+            # A*'s estimate
+            LIB.g_field_ref(self.g, net, kt, kv, thr, vthr, kt2, thr2, neck_cost if narrow else 0.0, neck_switch,
+                            via_cost, pres, int(hard), *bbox)
+            LIB.g_field_use(self.g, 1, field_w)
+        try:
+            return self._seed_route(net, kt, kv, thr, vthr, kt2, thr2, narrow, s, pres, hard, tbox, hmul, neck_cost,
+                                    neck_switch, turn_cost, via_cost, bbox)
+        finally:
+            if field:
+                LIB.g_field_use(self.g, 0, 1.0)
+
+    def _seed_route(self, net, kt, kv, thr, vthr, kt2, thr2, narrow, s, pres, hard, tbox, hmul, neck_cost,
+                    neck_switch, turn_cost, via_cost, bbox):
         if LIB.g_seed(self.g, ptr(s), len(s), net, thr, thr2, int(narrow), kt, kt2, pres, int(hard),
                       *tbox, hmul) == 0:
             return None
@@ -180,6 +206,14 @@ class Grid:
     def pops(self):
         """Heap pops since the last call (the search log's measure of work)."""
         return int(LIB.g_pops(self.g))
+
+    def field_pops(self):
+        """The CPU field's pops since the last call."""
+        return int(LIB.g_field_pops(self.g))
+
+    def last_cost(self):
+        """The cost of the last path found (g at the target it reached)."""
+        return float(LIB.g_last_cost(self.g))
 
     def stamp(self, nodes, thin, vias, rt, rt2, rv, sign):
         nodes, vias = i32(nodes), i32(vias)

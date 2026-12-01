@@ -10,6 +10,7 @@ clearances, so there is one set of arrays per net clearance in use (D1[ci]
 for nets of clearance clrs[ci]).
 """
 import math
+import os
 
 import numpy as np
 import shapely
@@ -214,13 +215,17 @@ class Board:
         cmax = max([r["clearance"] for r in self.net_rule] + [self.edge_clr, self.hole_clr] +
                    [it[3] for it in self.items])
         self.rmax = max(wmax, vmax) / 2 + cmax + 0.1
-        for l, g, n, c, fixed in self.items:
-            if g.is_empty:
-                continue
-            idx, X, Y = self.patch(g, self.rmax)
-            dist = shapely.distance(g, shapely.points(X, Y))
-            for ci, cn in enumerate(self.clrs):
-                self.merge(ci, l * WH + idx, (dist - (c if fixed else max(c, cn))).astype(np.float32), n)
+        if os.environ.get("TROUTING_STATIC") == "py":
+            # shapely, one item at a time (the reference the C build is checked against)
+            for l, g, n, c, fixed in self.items:
+                if g.is_empty:
+                    continue
+                idx, X, Y = self.patch(g, self.rmax)
+                dist = shapely.distance(g, shapely.points(X, Y))
+                for ci, cn in enumerate(self.clrs):
+                    self.merge(ci, l * WH + idx, (dist - (c if fixed else max(c, cn))).astype(np.float32), n)
+        else:
+            self.static_c()
 
         # board edge: outside is blocked outright, near the edge keeps edge clearance
         allidx, X, Y = self.patch(self.outline, self.res)
@@ -247,10 +252,16 @@ class Board:
             for l, g in self.notrack:
                 if g.is_empty:
                     continue
-                idx, X, Y = self.patch(g, self.rmax)
-                dist = shapely.distance(g, shapely.points(X, Y)).astype(np.float32)
-                sel = l * WH + idx
-                self.NT[sel] = np.minimum(self.NT[sel], dist)
+                if os.environ.get("TROUTING_STATIC") == "py":
+                    idx, X, Y = self.patch(g, self.rmax)
+                    dist = shapely.distance(g, shapely.points(X, Y)).astype(np.float32)
+                    sel = l * WH + idx
+                    self.NT[sel] = np.minimum(self.NT[sel], dist)
+                else:
+                    from .core import LIB, ptr
+                    box, part_off, ring_off, pt_off, pts = self.rings_of([g], self.rmax)
+                    LIB.s_min_dist(self.W, self.H, self.ox, self.oy, self.res, l, ptr(box), ptr(part_off),
+                                   ptr(ring_off), ptr(pt_off), ptr(pts), ptr(self.NT))
 
         # where vias may not go
         self.via_block = np.zeros(L * WH, np.uint8)
@@ -260,6 +271,45 @@ class Board:
                 for ln in k["layers"]:
                     if ln in self.li:
                         self.via_block[self.cells_in(g, self.li[ln])] = 1
+
+    def patch_box(self, geom, grow):
+        """Board.patch's cell ranges (xa, xb, ya, yb), inclusive."""
+        bx0, by0, bx1, by1 = geom.bounds
+        return (max(0, int((bx0 - grow - self.ox) / self.res)), min(self.W - 1, int((bx1 + grow - self.ox) / self.res) + 1),
+                max(0, int((by0 - grow - self.oy) / self.res)), min(self.H - 1, int((by1 + grow - self.oy) / self.res) + 1))
+
+    def rings_of(self, geoms, grow):
+        """The polygons' rings as flat arrays for the C build: patch boxes, and per geometry its
+        parts, per part its rings (outside first, then holes), per ring its points (x, y)."""
+        box, part_off, ring_off, pt_off, pts = [], [0], [0], [0], []
+        for g in geoms:
+            box.extend(self.patch_box(g, grow))
+            parts = list(g.geoms) if hasattr(g, "geoms") else [g]
+            for part in parts:
+                if part.geom_type != "Polygon" or part.is_empty:
+                    continue
+                for ring in [part.exterior] + list(part.interiors):
+                    c = np.asarray(ring.coords, np.float64)[:, :2]
+                    pts.append(c)
+                    pt_off.append(pt_off[-1] + len(c))
+                ring_off.append(len(pt_off) - 1)
+            part_off.append(len(ring_off) - 1)
+        return (np.asarray(box, np.int32), np.asarray(part_off, np.int64), np.asarray(ring_off, np.int64),
+                np.asarray(pt_off, np.int64), np.ascontiguousarray(np.concatenate(pts) if pts else np.zeros((0, 2))))
+
+    def static_c(self):
+        """build_static's item loop in C, in double and threaded: the same arrays as shapely's."""
+        from .core import LIB, ptr
+        items = [it for it in self.items if not it[1].is_empty]
+        box, part_off, ring_off, pt_off, pts = self.rings_of([it[1] for it in items], self.rmax)
+        layer = np.asarray([it[0] for it in items], np.int32)
+        net = np.asarray([it[2] for it in items], np.int32)
+        clr = np.asarray([it[3] for it in items], np.float64)
+        fixed = np.asarray([bool(it[4]) for it in items], np.uint8)
+        cls = np.asarray(self.clrs, np.float64)
+        LIB.s_build(self.W, self.H, self.L, self.ox, self.oy, self.res, len(self.clrs), ptr(cls), len(items),
+                    ptr(layer), ptr(net), ptr(clr), ptr(fixed), ptr(box), ptr(part_off), ptr(ring_off), ptr(pt_off),
+                    ptr(pts), ptr(self.D1), ptr(self.D2), ptr(self.N1), int(os.environ.get("TROUTING_THREADS", "0")))
 
     def static_d(self, n, sl=slice(None)):
         """Net n's room from fixed copper (mm beyond the clearance) at nodes sl."""

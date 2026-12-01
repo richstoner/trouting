@@ -111,10 +111,26 @@ def run_kicad(py, args, timeout=600):
 
 def drc(cli, pcb, work, name):
     """{violation type: count} and the number of unconnected pads, by KiCad's DRC."""
+    return drc_finish(drc_start(cli, pcb, work, name))
+
+
+def drc_start(cli, pcb, work, name):
+    """Start KiCad's DRC on pcb in the background (it reads the board file only, so it can run
+    while the router works); drc_finish collects it."""
     if not cli:
-        return None, None
+        return None
     rpt = os.path.join(work, name + "-drc.txt")
-    subprocess.run([cli, "pcb", "drc", "-o", rpt, pcb], capture_output=True)
+    p = subprocess.Popen([cli, "pcb", "drc", "-o", rpt, pcb], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    return p, rpt
+
+
+def drc_finish(started):
+    """({violation type: count}, unconnected pads) of a drc_start, or (None, None)."""
+    if started is None:
+        return None, None
+    p, rpt = started
+    p.wait()
     if not os.path.exists(rpt):
         return None, None
     with open(rpt, encoding="utf-8", errors="replace") as fh:
@@ -164,14 +180,21 @@ def _route(setup):
             "stalled": getattr(r, "stalled", False), "history": r.history}
 
 
-def _init_route(board_json, png_dir, until=None):
-    """Each worker's board (on Windows a worker is a fresh Python and reads it itself)."""
+def _init_route(board_json, png_dir, until=None, board_pkl=None):
+    """Each worker's board. A forked worker has the parent's; a spawned one (Windows, macOS) loads
+    the board the parent built (board_pkl, about 0.1 s) instead of building it again (about 15 s
+    on a 6-layer board), or reads it itself without one."""
     global _BOARD, _PNG_DIR, _BOARD_FROM, _UNTIL
     _PNG_DIR, _UNTIL = png_dir, until
     if _BOARD is None or _BOARD_FROM != board_json:
-        from .board import Board
-        with open(board_json, encoding="utf-8") as fh:
-            _BOARD = Board(json.load(fh))
+        if board_pkl and os.path.exists(board_pkl):
+            import pickle
+            with open(board_pkl, "rb") as fh:
+                _BOARD = pickle.load(fh)
+        else:
+            from .board import Board
+            with open(board_json, encoding="utf-8") as fh:
+                _BOARD = Board(json.load(fh))
         _BOARD_FROM = board_json
 
 
@@ -218,13 +241,20 @@ def route_portfolio(board_json, tries, jobs, log, png_dir=None, minutes="default
         log("  %d nets on fine-pitch pins take the board's smaller via size (%s)"
             % (len(_BOARD.fanout_via), ", ".join("%g/%g mm" % s for s in sizes)))
     setups = portfolio(tries, plane_cost)
-    from .parallel import Timeout, pmap
+    from .parallel import Timeout, pmap, use_fork
+    board_pkl = None
+    if not use_fork() and min(jobs, len(setups)) > 1:
+        # spawned workers load the board built above instead of each building it again
+        import pickle
+        board_pkl = os.path.splitext(board_json)[0] + ".board.pkl"
+        with open(board_pkl, "wb") as fh:
+            pickle.dump(_BOARD, fh, protocol=pickle.HIGHEST_PROTOCOL)
     results = []
     deadline = [None]
     try:
         # forked workers share the board read above; spawned ones read it again
         for res in pmap(_route, setups, fit_jobs(jobs, len(setups), log), deadline=lambda: deadline[0],
-                        init=_init_route, initargs=(board_json, png_dir, until)):
+                        init=_init_route, initargs=(board_json, png_dir, until, board_pkl)):
             log("  setup via %4.1f, plane %.1f: %2d unrouted, %3d vias, %6.0f mm  (%d rounds, %.0fs%s)"
                 % (res["setup"] + (res["unrouted"], res["vias"], res["length"], res["rounds"], res["secs"],
                                    ", out of time" if res["out_of_time"] else
@@ -262,6 +292,8 @@ def main(argv=None):
                     help="what a track on a plane layer costs, against 1 on a signal layer, in every "
                          "setup (default: 1.0 to 2.5, by setup). A high cost such as 1000 keeps "
                          "the planes whole: a net goes there only when it has no other way")
+    ap.add_argument("--no-drc", action="store_true",
+                    help="don't run KiCad's DRC before and after (when the caller runs its own)")
     ap.add_argument("--no-suggest", action="store_true",
                     help="if the board doesn't route fully, don't look for parts to move or rotate")
     ap.add_argument("--png", metavar="FILE",
@@ -289,7 +321,8 @@ def main(argv=None):
         log("reading %s" % os.path.basename(src))
         for l in run_kicad(py, ["dump", w_src, j] + rip):
             log("  " + l)
-        before, before_unc = drc(cli, w_src, work, "before")
+        # the "before" DRC reads the board file only: it runs while the router works
+        before_drc = None if a.no_drc else drc_start(cli, w_src, work, "before")
 
         best = route_portfolio(j, a.tries, a.jobs, log, work if a.png else None,
                                "default" if a.max_minutes is None else a.max_minutes, a.plane_cost)
@@ -300,7 +333,8 @@ def main(argv=None):
         log("best: via cost %.1f, plane cost %.1f" % best["setup"])
         for l in run_kicad(py, ["apply", w_src, routes, w_out] + rip):
             log("  " + l)
-        after, after_unc = drc(cli, w_out, work, "after")
+        before, before_unc = drc_finish(before_drc)
+        after, after_unc = (None, None) if a.no_drc else drc(cli, w_out, work, "after")
 
         if out == src:
             bak = src + ".trouting-bak"
