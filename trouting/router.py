@@ -276,7 +276,7 @@ class Router:
             xa, ya, xb, yb = max(xa, 0), max(ya, 0), min(xb, b.W - 1), min(yb, b.H - 1)
             h, wd = yb - ya + 1, xb - xa + 1
             ys, xs = np.mgrid[ya:yb + 1, xa:xb + 1]
-            ok = (b.static_d(n, (l * b.WH + ys * b.W + xs).ravel()) >= thr).reshape(h, wd)
+            ok = (b.track_room(n, (l * b.WH + ys * b.W + xs).ravel()) >= thr).reshape(h, wd)
 
             def local(cells):
                 m = np.zeros((h, wd), bool)
@@ -454,7 +454,7 @@ class Router:
         lab, group, _ = self.pour_pieces(n, l, mask)
         sure, _ = self.solid_fill(lab, group)
         sl = slice(l * b.WH, (l + 1) * b.WH)
-        stat = b.static_d(n, sl)
+        stat = b.track_room(n, sl)
         cx, cy = b.to_cell(*ctr)
         found = []
         for dx in (-1, 0, 1):

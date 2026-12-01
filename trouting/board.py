@@ -190,12 +190,19 @@ class Board:
             c = max(self.hole_clr, h.get("clearance") or 0.0)
             for l in range(self.L):
                 self.items.append((l, g, NO_NET, c, True))
+        # A rule area that forbids tracks but not vias isn't copper: vias pass through it
+        # and a plane's pour may fill it (as KiCad has it). It goes into NT (build_static),
+        # which only tracks keep out of. One that forbids both stays a block, as before.
+        self.notrack = []
         for k in d["keepouts"]:
             if k["tracks"]:
                 g = shape_of(k)
                 for ln in k["layers"]:
                     if ln in self.li:
-                        self.items.append((self.li[ln], g, NO_NET, 0.0, True))
+                        if k["vias"]:
+                            self.items.append((self.li[ln], g, NO_NET, 0.0, True))
+                        else:
+                            self.notrack.append((self.li[ln], g))
 
     def build_static(self):
         L, WH, C = self.L, self.WH, len(self.clrs)
@@ -233,6 +240,18 @@ class Board:
         self.inside = np.zeros(WH, bool)
         self.inside[allidx[inside]] = True
 
+        # distance to the no-track rule areas (0 inside), None if there are none
+        self.NT = None
+        if self.notrack:
+            self.NT = np.full(L * WH, BIG, np.float32)
+            for l, g in self.notrack:
+                if g.is_empty:
+                    continue
+                idx, X, Y = self.patch(g, self.rmax)
+                dist = shapely.distance(g, shapely.points(X, Y)).astype(np.float32)
+                sel = l * WH + idx
+                self.NT[sel] = np.minimum(self.NT[sel], dist)
+
         # where vias may not go
         self.via_block = np.zeros(L * WH, np.uint8)
         for k in self.d["keepouts"]:
@@ -246,6 +265,12 @@ class Board:
         """Net n's room from fixed copper (mm beyond the clearance) at nodes sl."""
         ci = self.cc[n]
         return np.where(self.N1[ci][sl] == n, self.D2[ci][sl], self.D1[ci][sl])
+
+    def track_room(self, n, sl=slice(None)):
+        """Net n's room for a track centreline at nodes sl: from fixed copper and from
+        the no-track rule areas (which vias and pours ignore)."""
+        d = self.static_d(n, sl)
+        return d if self.NT is None else np.minimum(d, self.NT[sl])
 
     def merge(self, ci, idx, dn, n):
         d1, d2, n1 = self.D1[ci][idx], self.D2[ci][idx], self.N1[ci][idx]

@@ -66,7 +66,7 @@ def _lib():
     P = C.c_void_p
     f, i, l = C.c_float, C.c_int, C.c_int64
     lib.g_new.restype = P
-    lib.g_new.argtypes = [i, i, i, i, i, P, P, P, P, P]
+    lib.g_new.argtypes = [i, i, i, i, i, P, P, P, P, P, P]
     lib.g_free.argtypes = [P]
     lib.g_occ.restype = P
     lib.g_occ.argtypes = [P]
@@ -120,8 +120,11 @@ class Grid:
     def __init__(self, board, K, layer_cost):
         b = board
         self.keep = [np.ascontiguousarray(x) for x in (b.D1, b.D2, b.N1, b.via_block)]
+        # the no-track rule areas (None: there are none)
+        self.nt = None if b.NT is None else np.ascontiguousarray(b.NT, np.float32)
         self.lc = np.asarray(layer_cost, np.float32)
-        self.g = LIB.g_new(b.W, b.H, b.L, K, len(b.clrs), *[ptr(x) for x in self.keep], ptr(self.lc))
+        self.g = LIB.g_new(b.W, b.H, b.L, K, len(b.clrs), *[ptr(x) for x in self.keep],
+                           None if self.nt is None else ptr(self.nt), ptr(self.lc))
         self.N = b.L * b.WH
         self.K = K
         self.occ = np.ctypeslib.as_array(C.cast(LIB.g_occ(self.g), C.POINTER(C.c_uint16)), (K * self.N,))

@@ -4,7 +4,10 @@
  * The grid: L copper layers of W x H cells, node = l*W*H + y*W + x.
  *
  * Static copper (pads, board edge, keepouts, holes, locked tracks) is a hard
- * block, precomputed in Python as, per node: d1 = distance (mm, minus the
+ * block. A rule area that forbids tracks but allows vias is not copper: nt =
+ * distance (mm) to it, per node; a track centreline needs nt >= its threshold,
+ * a via passes through, and lands on such a node only to reach a target (a
+ * plane). Otherwise static copper is precomputed in Python as, per node: d1 = distance (mm, minus the
  * clearance) to the nearest copper, n1 = its net, d2 = the same for the
  * nearest copper of any other net. There is a set for each clearance class
  * (the larger of the item's and the net's clearance is taken off); g_begin
@@ -39,6 +42,7 @@ typedef struct {
     const int32_t *n1;
     int C;
     const uint8_t *via_block;
+    const float *nt;        /* L*W*H: distance to a no-track rule area, or NULL */
     uint16_t *occ;          /* K*N */
     float *hist;            /* N */
     float layer_cost[32];
@@ -61,12 +65,12 @@ typedef struct {
 enum { M_SRC = 1, M_TGT = 2, M_OWN = 4, M_NOVIA = 8, M_OWN2 = 16, M_NECK = 32 };
 
 grid_t *g_new(int W, int H, int L, int K, int C, const float *d1, const float *d2, const int32_t *n1,
-              const uint8_t *via_block, const float *layer_cost)
+              const uint8_t *via_block, const float *nt, const float *layer_cost)
 {
     grid_t *G = calloc(1, sizeof *G);
     G->W = W; G->H = H; G->L = L; G->K = K; G->C = C;
     G->N = (int64_t)L * W * H;
-    G->D1 = d1; G->D2 = d2; G->N1 = n1; G->via_block = via_block;
+    G->D1 = d1; G->D2 = d2; G->N1 = n1; G->via_block = via_block; G->nt = nt;
     G->d1 = d1; G->d2 = d2; G->n1 = n1;
     for (int l = 0; l < L && l < 32; l++) G->layer_cost[l] = layer_cost[l];
     G->occ = calloc((size_t)K * G->N, sizeof *G->occ);
@@ -136,11 +140,18 @@ static inline int static_ok(const grid_t *G, int64_t v, int net, float thr)
     return d >= thr;
 }
 
-static inline int track_ok(const grid_t *G, int64_t v, int net, float thr, int narrow)
+static inline int track_ok_copper(const grid_t *G, int64_t v, int net, float thr, int narrow)
 {
     if (narrow)
         return (mk(G, v) & M_OWN2) || ((!G->neck_region || (mk(G, v) & M_NECK)) && static_ok(G, v, net, thr));
     return static_ok(G, v, net, thr) || (mk(G, v) & M_OWN);
+}
+
+/* ... and clear of the no-track rule areas. */
+static inline int track_ok(const grid_t *G, int64_t v, int net, float thr, int narrow)
+{
+    if (G->nt && G->nt[v] < thr) return 0;
+    return track_ok_copper(G, v, net, thr, narrow);
 }
 
 /* Narrow tracks only on cells marked M_NECK (on), or wherever they fit (off). */
@@ -273,7 +284,9 @@ int64_t g_route(grid_t *G, int net, int kt, int kv, float thr, float vthr,
             for (int l2 = 0; l2 < L; l2++) {
                 if (l2 == l) continue;
                 int64_t v = l2 * WH + xy;
-                if (!track_ok(G, v, net, thrs[s], s)) continue;
+                /* in a no-track area a via lands only on a target (a plane): no track leaves it */
+                if (!track_ok(G, v, net, thrs[s], s) &&
+                    !((mk(G, v) & M_TGT) && track_ok_copper(G, v, net, thrs[s], s))) continue;
                 float gv = gu + c;
                 int64_t sv = s * N + v;
                 if (G->seen[sv] != gen || gv < G->g[sv]) {
