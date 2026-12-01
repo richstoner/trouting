@@ -147,6 +147,7 @@ _BOARD = None
 _PNG_DIR = None                                  # set when --png is asked for: each setup draws its result here
 DEFAULT_MINUTES = None                           # the routing's time, all setups together (None: no limit)
 _UNTIL = None                                    # when the routing has to be done (time.time()), or None
+_GPU = "auto"                                    # the GPU's guidance field: auto (when Metal is there), on, off
 
 
 def _route(setup):
@@ -154,6 +155,9 @@ def _route(setup):
     via_cost, plane_cost = setup
     o = Options()
     o.via_cost, o.plane_layer_cost = via_cost, plane_cost
+    eng = gpu_engine()
+    if eng is not None:
+        o.engine, o.gpu_field = eng, True
     if _UNTIL is not None:
         # what's left of the routing's time, less a tenth for what comes after the
         # negotiation (the endgame and the clean-up), at least a minute
@@ -180,12 +184,38 @@ def _route(setup):
             "stalled": getattr(r, "stalled", False), "history": r.history}
 
 
-def _init_route(board_json, png_dir, until=None, board_pkl=None):
+def gpu_engine():
+    """The Metal engine for this process when _GPU allows it (None: route on the CPU alone)."""
+    if _GPU == "off":
+        return None
+    from . import metal
+    ok, why = metal.available()
+    if not ok:
+        if _GPU == "on":
+            raise RuntimeError("trouting: --gpu on, but no Metal: " + why)
+        return None
+    return metal.engine()
+
+
+def engine_line():
+    """What routes: the GPU's guidance field (and on what), or the CPU alone (and why)."""
+    if _GPU == "off":
+        return "engine: CPU (--gpu off)"
+    from . import metal
+    ok, why = metal.available()
+    if ok:
+        return "engine: Metal guidance fields on %s, A* on the CPU" % why
+    if _GPU == "on":
+        sys.exit("trouting: --gpu on, but no Metal: " + why)
+    return "engine: CPU (no Metal: %s)" % why
+
+
+def _init_route(board_json, png_dir, until=None, board_pkl=None, gpu="auto"):
     """Each worker's board. A forked worker has the parent's; a spawned one (Windows, macOS) loads
     the board the parent built (board_pkl, about 0.1 s) instead of building it again (about 15 s
     on a 6-layer board), or reads it itself without one."""
-    global _BOARD, _PNG_DIR, _BOARD_FROM, _UNTIL
-    _PNG_DIR, _UNTIL = png_dir, until
+    global _BOARD, _PNG_DIR, _BOARD_FROM, _UNTIL, _GPU
+    _PNG_DIR, _UNTIL, _GPU = png_dir, until, gpu
     if _BOARD is None or _BOARD_FROM != board_json:
         if board_pkl and os.path.exists(board_pkl):
             import pickle
@@ -208,6 +238,8 @@ def fit_jobs(jobs, n_items, log):
     from .parallel import fit_jobs as fit, use_fork
     b = _BOARD
     each = 50 * b.W * b.H * b.L * (1 if use_fork() else 2) + (50 << 20)
+    if _GPU != "off" and sys.platform == "darwin":
+        each += 60 * b.W * b.H * b.L       # the Metal engine's copies of the grid and the field's scratch
     want = max(1, min(jobs, n_items))
     n, free = fit(want, each)
     if n < want:
@@ -224,7 +256,7 @@ def portfolio(tries, plane_cost=None):
     return [(v, plane_cost) for v in dict.fromkeys(v for v, _ in SETUPS)][:tries]
 
 
-def route_portfolio(board_json, tries, jobs, log, png_dir=None, minutes="default", plane_cost=None):
+def route_portfolio(board_json, tries, jobs, log, png_dir=None, minutes="default", plane_cost=None, gpu=None):
     """Route the board with tries setups, jobs at a time; the best result. minutes:
     the time they get all together (each stops when it's up and keeps its best
     try; "default": DEFAULT_MINUTES, None or 0: no limit). plane_cost: the cost of
@@ -233,7 +265,9 @@ def route_portfolio(board_json, tries, jobs, log, png_dir=None, minutes="default
     if minutes == "default":
         minutes = DEFAULT_MINUTES
     until = t + 60.0 * minutes if minutes else None
-    _init_route(board_json, png_dir, until)
+    gpu = gpu or _GPU
+    _init_route(board_json, png_dir, until, gpu=gpu)
+    log(engine_line())
     log("board read: %d x %d cells x %d layers, %d nets to join (%.1fs)"
         % (_BOARD.W, _BOARD.H, _BOARD.L, sum(1 for ts in _BOARD.terminals.values() if len(ts) > 1), time.time() - t))
     if _BOARD.fanout_via:
@@ -254,7 +288,7 @@ def route_portfolio(board_json, tries, jobs, log, png_dir=None, minutes="default
     try:
         # forked workers share the board read above; spawned ones read it again
         for res in pmap(_route, setups, fit_jobs(jobs, len(setups), log), deadline=lambda: deadline[0],
-                        init=_init_route, initargs=(board_json, png_dir, until, board_pkl)):
+                        init=_init_route, initargs=(board_json, png_dir, until, board_pkl, gpu)):
             log("  setup via %4.1f, plane %.1f: %2d unrouted, %3d vias, %6.0f mm  (%d rounds, %.0fs%s)"
                 % (res["setup"] + (res["unrouted"], res["vias"], res["length"], res["rounds"], res["secs"],
                                    ", out of time" if res["out_of_time"] else
@@ -292,6 +326,9 @@ def main(argv=None):
                     help="what a track on a plane layer costs, against 1 on a signal layer, in every "
                          "setup (default: 1.0 to 2.5, by setup). A high cost such as 1000 keeps "
                          "the planes whole: a net goes there only when it has no other way")
+    ap.add_argument("--gpu", choices=("auto", "on", "off"), default="auto",
+                    help="the guidance field on the GPU (Metal, Apple silicon): auto uses it when it's there, "
+                         "on insists, off routes on the CPU alone (default: auto)")
     ap.add_argument("--no-drc", action="store_true",
                     help="don't run KiCad's DRC before and after (when the caller runs its own)")
     ap.add_argument("--no-suggest", action="store_true",
@@ -325,7 +362,7 @@ def main(argv=None):
         before_drc = None if a.no_drc else drc_start(cli, w_src, work, "before")
 
         best = route_portfolio(j, a.tries, a.jobs, log, work if a.png else None,
-                               "default" if a.max_minutes is None else a.max_minutes, a.plane_cost)
+                               "default" if a.max_minutes is None else a.max_minutes, a.plane_cost, gpu=a.gpu)
         routes = os.path.join(work, "routes.json")
         with open(routes, "w", encoding="utf-8") as fh:
             json.dump(best["out"], fh)
