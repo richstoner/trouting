@@ -68,6 +68,10 @@ typedef struct {
     uint8_t *fdone; int64_t fdcap;
     int64_t fpops;          /* g_field_ref's pops since the last g_field_pops() */
     float last_cost;        /* g_route's last path cost (g of the target it reached) */
+    float field_clamp;      /* the field is read as min(h, clamp): a field stopped early is exact only
+                               below clamp, and clamp bounds the rest from below (FIELD_INF: exact) */
+    int ext;                /* which of occ (1), hist (2), mark (4), mark_gen (8) the caller owns */
+    int hfield_ext;         /* hfield is the caller's (the GPU's) */
     int neck_region;        /* narrow tracks only where marked M_NECK (else anywhere) */
     /* heap */
     float *hf;
@@ -77,8 +81,21 @@ typedef struct {
 
 enum { M_SRC = 1, M_TGT = 2, M_OWN = 4, M_NOVIA = 8, M_OWN2 = 16, M_NECK = 32 };
 
+grid_t *g_new_ext(int W, int H, int L, int K, int C, const float *d1, const float *d2, const int32_t *n1,
+                  const uint8_t *via_block, const float *nt, const float *layer_cost,
+                  uint16_t *occ, float *hist, uint8_t *mark, uint32_t *mark_gen);
+
 grid_t *g_new(int W, int H, int L, int K, int C, const float *d1, const float *d2, const int32_t *n1,
               const uint8_t *via_block, const float *nt, const float *layer_cost)
+{
+    return g_new_ext(W, H, L, K, C, d1, d2, n1, via_block, nt, layer_cost, NULL, NULL, NULL, NULL);
+}
+
+/* g_new, with the occupancy, history and marks in memory the caller owns (zeroed; the Metal
+ * engine's shared buffers, which the GPU reads too); NULL: allocated here. */
+grid_t *g_new_ext(int W, int H, int L, int K, int C, const float *d1, const float *d2, const int32_t *n1,
+                  const uint8_t *via_block, const float *nt, const float *layer_cost,
+                  uint16_t *occ, float *hist, uint8_t *mark, uint32_t *mark_gen)
 {
     grid_t *G = calloc(1, sizeof *G);
     G->W = W; G->H = H; G->L = L; G->K = K; G->C = C;
@@ -86,13 +103,14 @@ grid_t *g_new(int W, int H, int L, int K, int C, const float *d1, const float *d
     G->D1 = d1; G->D2 = d2; G->N1 = n1; G->via_block = via_block; G->nt = nt;
     G->d1 = d1; G->d2 = d2; G->n1 = n1;
     for (int l = 0; l < L && l < 32; l++) G->layer_cost[l] = layer_cost[l];
-    G->occ = calloc((size_t)K * G->N, sizeof *G->occ);
-    G->hist = calloc(G->N, sizeof *G->hist);
+    G->ext = (occ ? 1 : 0) | (hist ? 2 : 0) | (mark ? 4 : 0) | (mark_gen ? 8 : 0);
+    G->occ = occ ? occ : calloc((size_t)K * G->N, sizeof *G->occ);
+    G->hist = hist ? hist : calloc(G->N, sizeof *G->hist);
     G->g = malloc(2 * G->N * sizeof *G->g);
     G->parent = malloc(2 * G->N * sizeof *G->parent);
     G->seen = calloc(2 * G->N, sizeof *G->seen);
-    G->mark_gen = calloc(G->N, sizeof *G->mark_gen);
-    G->mark = calloc(G->N, 1);
+    G->mark_gen = mark_gen ? mark_gen : calloc(G->N, sizeof *G->mark_gen);
+    G->mark = mark ? mark : calloc(G->N, 1);
     G->stamp_gen = calloc(G->N, sizeof *G->stamp_gen);
     G->hcap = 1 << 20;
     G->hf = malloc(G->hcap * sizeof *G->hf);
@@ -102,9 +120,13 @@ grid_t *g_new(int W, int H, int L, int K, int C, const float *d1, const float *d
 
 void g_free(grid_t *G)
 {
-    free(G->occ); free(G->hist); free(G->g); free(G->parent); free(G->seen);
-    free(G->mark_gen); free(G->mark); free(G->stamp_gen); free(G->hf); free(G->hn);
-    free(G->hfield); free(G->fhf); free(G->fhn); free(G->fdone);
+    if (!(G->ext & 1)) free(G->occ);
+    if (!(G->ext & 2)) free(G->hist);
+    if (!(G->ext & 4)) free(G->mark);
+    if (!(G->ext & 8)) free(G->mark_gen);
+    free(G->g); free(G->parent); free(G->seen); free(G->stamp_gen); free(G->hf); free(G->hn);
+    if (!G->hfield_ext) free(G->hfield);
+    free(G->fhf); free(G->fhn); free(G->fdone);
     free(G);
 }
 
@@ -229,14 +251,32 @@ static int32_t fpop(grid_t *G, float *f)
     return top;
 }
 
+/* Use a field someone else computed (the GPU, into its shared memory) over this box: the
+ * layout g_field_box sets up (box clipped to the grid the same way). */
+void g_field_ext(grid_t *G, float *h, int x0, int y0, int x1, int y1, int S, float clamp)
+{
+    G->field_clamp = clamp;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= G->W) x1 = G->W - 1;
+    if (y1 >= G->H) y1 = G->H - 1;
+    if (!G->hfield_ext) { free(G->hfield); G->hfcap = 0; }
+    G->hfield = h; G->hfield_ext = 1;
+    G->hx0 = x0; G->hy0 = y0; G->hbw = x1 - x0 + 1; G->hbh = y1 - y0 + 1; G->hS = S;
+}
+
+uint32_t g_gen(grid_t *G) { return G->gen; }
+
 /* Make room for a field over this box and these states; set its geometry. */
 float *g_field_box(grid_t *G, int x0, int y0, int x1, int y1, int S)
 {
+    if (G->hfield_ext) { G->hfield = NULL; G->hfcap = 0; G->hfield_ext = 0; }
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 >= G->W) x1 = G->W - 1;
     if (y1 >= G->H) y1 = G->H - 1;
     G->hx0 = x0; G->hy0 = y0; G->hbw = x1 - x0 + 1; G->hbh = y1 - y0 + 1; G->hS = S;
+    G->field_clamp = FIELD_INF;
     int64_t n = (int64_t)S * G->L * G->hbw * G->hbh;
     if (n > G->hfcap) {
         G->hfcap = n;
@@ -249,6 +289,7 @@ int64_t g_field_ref(grid_t *G, int net, int kt, int kv, float thr, float vthr, i
                     float neck_cost, float neck_switch, float via_cost, float pres, int hard,
                     int x0, int y0, int x1, int y1)
 {
+#pragma clang fp contract(off)
     const int W = G->W, L = G->L;
     const int64_t WH = (int64_t)W * G->H, N = G->N;
     const int S = neck_cost > 0 ? 2 : 1;
@@ -411,7 +452,8 @@ int64_t g_route(grid_t *G, int net, int kt, int kv, float thr, float vthr,
                       int mn = ddx < ddy ? ddx : ddy, mx = ddx < ddy ? ddy : ddx; \
                       hmul * minlc * (mx - mn + SQ2 * mn); })
 /* the estimate for search node (state s_, layer l_, x_, y_): the field's, or the octile one */
-#define HN(s_, l_, x_, y_) (G->field_on ? G->field_w * G->hfield[FIDX(G, (s_), (l_), (x_), (y_))] : HEUR((x_), (y_)))
+#define HN(s_, l_, x_, y_) (G->field_on ? G->field_w * fminf(G->hfield[FIDX(G, (s_), (l_), (x_), (y_))], G->field_clamp) \
+                                          : HEUR((x_), (y_)))
 #define DEAD(h_) ((h_) >= 0.5f * FIELD_INF)      /* no target reachable from there */
 
     int64_t found = -1;
@@ -533,7 +575,8 @@ int64_t g_seed(grid_t *G, const int32_t *src, int64_t n, int net, float thr, flo
                 int l = v / WH;
                 if (x < G->hx0 || x >= G->hx0 + G->hbw || y < G->hy0 || y >= G->hy0 + G->hbh) continue;
                 h = G->hfield[FIDX(G, s, l, x, y)];
-                if (h >= FIELD_INF) continue;           /* can't reach a target from here */
+                if (h > G->field_clamp) h = G->field_clamp;
+                if (h >= 0.5f * FIELD_INF) continue;    /* can't reach a target from here */
                 h *= G->field_w;
             } else
                 h = hmul * minlc * (mx - mn + 1.41421356f * mn);

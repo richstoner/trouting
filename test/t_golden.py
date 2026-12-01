@@ -26,6 +26,10 @@ def main():
     ap.add_argument("--log", action="store_true", help="write the search and net logs")
     ap.add_argument("--field-check", action="store_true",
                     help="with --log: also run each search guided by the CPU field and log both")
+    ap.add_argument("--field-compare", action="store_true",
+                    help="with --log: compute each search's field on the CPU and the GPU, log how they compare")
+    ap.add_argument("--gpu", action="store_true", help="route with the GPU's guidance field")
+    ap.add_argument("--gpu-min", type=int, help="the smallest box (cells) that gets the GPU's field")
     ap.add_argument("--compare", nargs=2, metavar="JSON")
     a = ap.parse_args()
     if a.compare:
@@ -45,6 +49,16 @@ def main():
     if a.log:
         o.search_log, o.net_log = [], []
         o.field_check = a.field_check
+        o.field_compare = a.field_compare
+    if a.gpu or a.field_compare:
+        from trouting import metal
+        ok, why = metal.available()
+        if not ok:
+            sys.exit("no Metal: " + why)
+        o.engine = metal.engine()
+        o.gpu_field = a.gpu
+        if a.gpu_min is not None:
+            o.gpu_min_cells = a.gpu_min
     t0 = time.time()
     b = Board(json.load(open(os.path.join(ROOT, "test", "boards", a.board + ".json"))))
     t1 = time.time()

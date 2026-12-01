@@ -67,6 +67,12 @@ class Options:
     net_log = None
     field_check = False      # with search_log: also run each search guided by the CPU field, and log
                              # its work and cost beside the normal one's (the normal path is kept)
+    field_compare = False    # with search_log: compute each search's field on the CPU and the GPU and log
+                             # how they compare (needs engine)
+    engine = None            # a trouting.metal Engine: the grid lives in its shared buffers
+    gpu_field = False        # route with the GPU's guidance field (needs engine)
+    gpu_min_cells = 150000   # boxes of fewer cells (x * y) keep the octile estimate (the field costs more
+                             # than it saves there)
 
 
 class Router:
@@ -149,7 +155,7 @@ class Router:
                 "rv": [reach(vs, k) for k in range(self.K)],
             })
         lc = [self.o.plane_layer_cost if l in b.plane_layers else 1.0 for l in range(b.L)]
-        self.grid = Grid(b, self.K, lc)
+        self.grid = Grid(b, self.K, lc, engine=self.o.engine)
 
         # per net: own copper (always usable), no-via cells, plane targets
         self.nets = []
@@ -680,6 +686,9 @@ class Router:
         around them and search again."""
         b, p = self.b, self.per[n]
         log = self.o.search_log
+        # the GPU's guidance field as A*'s estimate, on boxes big enough to repay it
+        use_field = "gpu" if (self.o.gpu_field and self.grid.engine is not None and
+                              (box[2] - box[0] + 1) * (box[3] - box[1] + 1) >= self.o.gpu_min_cells) else False
         for _ in range(4):
             if log is not None:
                 self.grid.pops()
@@ -689,15 +698,21 @@ class Router:
                                    kt2=p["kt2"], thr2=p["thr2"], own2=self.own2.get(n),
                                    neck_cost=self.o.neck_cost if self.neck_w[n] else 0.0,
                                    neck_switch=self.o.neck_switch, turn_cost=self.o.turn_cost,
-                                   neck=self.neck_cells.get(n))
+                                   neck=self.neck_cells.get(n), field=use_field)
             if log is not None:
                 e = {"r": self._round, "ph": self._phase, "n": int(n), "g": self._grow,
                      "box": [int(box[2] - box[0] + 1), int(box[3] - box[1] + 1)],
                      "ns": int(len(src)), "nt": int(len(tgt)), "pops": self.grid.pops(),
                      "t": time.perf_counter() - t, "ok": path is not None, "hard": bool(self.hard),
-                     "plane": n in self.plane_mask}
+                     "plane": n in self.plane_mask, "field": bool(use_field)}
                 if path is not None:
                     e["cost"] = self.grid.last_cost()
+                if self.o.field_compare:
+                    e.update(self.grid.compare_fields(
+                        n, b.cc[n], p["kt"], p["kv"], p["thr"], p["vthr"], src, tgt, self.own[n], novia, box,
+                        self.o.via_cost, pres, hard=self.hard, kt2=p["kt2"], thr2=p["thr2"], own2=self.own2.get(n),
+                        neck_cost=self.o.neck_cost if self.neck_w[n] else 0.0, neck_switch=self.o.neck_switch,
+                        neck=self.neck_cells.get(n), early=self.o.field_compare == "early"))
                 if self.o.field_check:
                     kw = dict(hard=self.hard, kt2=p["kt2"], thr2=p["thr2"], own2=self.own2.get(n),
                               neck_cost=self.o.neck_cost if self.neck_w[n] else 0.0,
